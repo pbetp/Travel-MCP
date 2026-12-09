@@ -7,8 +7,8 @@ How it works
 - Every tool does the same two steps: (1) turn a place name into coordinates,
   (2) ask a free web API for data around those coordinates and return a dict for Claude to read.
 
-Data sources (all free, no API key): Open-Meteo (weather, geocoding), OpenStreetMap (places),
-Nominatim (backup geocoder).
+Data sources (all free, no API key): Open-Meteo (weather, geocoding), MET Norway (backup weather),
+OpenStreetMap (places), Nominatim (backup geocoder).
 
 Where it runs: on your own computer (Claude Code starts it and talks to it over stdio), or on a
 cloud host over HTTP so Claude can reach it from any device. See the last lines of this file.
@@ -17,6 +17,7 @@ cloud host over HTTP so Claude can reach it from any device. See the last lines 
 import datetime as dt
 import math
 import os
+import time
 from typing import Any, Literal
 from urllib.parse import urlencode
 
@@ -56,12 +57,15 @@ READ_ONLY = ToolAnnotations(readOnlyHint=True, openWorldHint=True)
 # Settings
 # ---------------------------------------------------------------------------
 
-# Free services ask clients to say who they are
-HEADERS = {"User-Agent": "travel-mcp/1.0 (open-source learning project)"}
+# Free services ask clients to say who they are. MET Norway blocks generic names, so we give a link.
+HEADERS = {"User-Agent": "travel-mcp/1.0 (+https://github.com/pbetp/Travel-MCP)"}
 
 GEOCODE_URL = "https://geocoding-api.open-meteo.com/v1/search"
 NOMINATIM_URL = "https://nominatim.openstreetmap.org/search"
 FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
+MET_NORWAY_URL = "https://api.met.no/weatherapi/locationforecast/2.0/complete"  # backup weather
+
+RETRY_PAUSE_SECONDS = 1.5  # wait this long before asking a busy service a second time
 
 # Public Overpass servers are free but often slow or full, so we try a second one if the first fails
 OVERPASS_URLS = [
@@ -82,6 +86,18 @@ WEATHER_CODES = {
     80: "Slight rain showers", 81: "Moderate rain showers", 82: "Violent rain showers",
     85: "Slight snow showers", 86: "Heavy snow showers",
     95: "Thunderstorm", 96: "Thunderstorm with slight hail", 99: "Thunderstorm with heavy hail",
+}  # fmt: skip
+
+# MET Norway describes the weather with words (symbol codes). We turn them into the WMO codes above,
+# so both weather services give the same descriptions. "thunder" is handled in _met_symbol_to_code.
+MET_SYMBOLS = {
+    "clearsky": 0, "fair": 1, "partlycloudy": 2, "cloudy": 3, "fog": 45,
+    "lightrain": 61, "rain": 63, "heavyrain": 65,
+    "lightrainshowers": 80, "rainshowers": 81, "heavyrainshowers": 82,
+    "lightsleet": 66, "sleet": 66, "lightsleetshowers": 66, "sleetshowers": 66,
+    "heavysleet": 67, "heavysleetshowers": 67,
+    "lightsnow": 71, "snow": 73, "heavysnow": 75,
+    "lightsnowshowers": 85, "snowshowers": 85, "heavysnowshowers": 86,
 }  # fmt: skip
 
 # What each accommodation type and place category means in OpenStreetMap tags
@@ -175,6 +191,35 @@ def _get_json(url: str, params: dict[str, Any]) -> Any:
     return resp.json()
 
 
+def _get_json_with_retry(url: str, params: dict[str, Any], tries: int = 2) -> Any:
+    """Like _get_json, but if the service is only busy or briefly down, wait and ask again."""
+    for attempt in range(1, tries + 1):
+        try:
+            return _get_json(url, params)
+        except httpx.HTTPError as error:
+            if attempt == tries or not _is_temporary(error):
+                raise
+            time.sleep(RETRY_PAUSE_SECONDS)
+
+
+def _is_temporary(error: httpx.HTTPError) -> bool:
+    """True for errors that often go away by themselves: 429 (too many requests), 5xx (server
+    problem) and network problems such as a timeout."""
+    if isinstance(error, httpx.TransportError):
+        return True
+    if isinstance(error, httpx.HTTPStatusError):
+        code = error.response.status_code
+        return code == 429 or code >= 500
+    return False
+
+
+def _describe(error: Exception) -> str:
+    """A short name for an error, for messages: 'HTTP 429' or e.g. 'ConnectTimeout'."""
+    if isinstance(error, httpx.HTTPStatusError):
+        return f"HTTP {error.response.status_code}"
+    return type(error).__name__
+
+
 # ---------------------------------------------------------------------------
 # Tool 1: weather
 # ---------------------------------------------------------------------------
@@ -218,12 +263,24 @@ def get_weather(location: str, days: int = 3, start_date: dt.date | None = None)
         params["end_date"] = end_date.isoformat()
 
     place = geocode(location)
-    params["latitude"] = place["latitude"]
-    params["longitude"] = place["longitude"]
+
+    # Plan A: Open-Meteo (asked twice if busy). Plan B: MET Norway. Both down: say why for each.
     try:
-        data = _get_json(FORECAST_URL, params)
-    except httpx.HTTPError as e:
-        raise RuntimeError("Could not fetch weather data. Please try again.") from e
+        return _weather_from_open_meteo(place, params)
+    except httpx.HTTPError as error:
+        open_meteo_problem = _describe(error)
+    try:
+        return _weather_from_met_norway(place, start_date, days)
+    except httpx.HTTPError as error:
+        raise RuntimeError(
+            f"Could not fetch weather data (Open-Meteo: {open_meteo_problem}; MET Norway: {_describe(error)}). "
+            "Please try again shortly."
+        ) from error
+
+
+def _weather_from_open_meteo(place: dict[str, Any], params: dict[str, Any]) -> dict[str, Any]:
+    params = {**params, "latitude": place["latitude"], "longitude": place["longitude"]}
+    data = _get_json_with_retry(FORECAST_URL, params)
 
     daily = data["daily"]
     forecast = [
@@ -251,6 +308,83 @@ def get_weather(location: str, days: int = 3, start_date: dt.date | None = None)
         "days": forecast,
         "source": "Weather data by Open-Meteo.com (CC BY 4.0)",
     }
+
+
+def _weather_from_met_norway(place: dict[str, Any], start_date: dt.date | None, days: int) -> dict[str, Any]:
+    """Backup forecast from MET Norway, turned into the same shape as the Open-Meteo result.
+
+    MET Norway does not give daily totals. It gives a list of time steps (every hour for the first
+    days, then every 6 hours), so we group the steps by day and add them up ourselves.
+    """
+    # MET Norway refuses coordinates with more than 4 decimals
+    data = _get_json(MET_NORWAY_URL, {"lat": round(place["latitude"], 4), "lon": round(place["longitude"], 4)})
+
+    # Shortcut: the times are in UTC and MET Norway does not tell us the time zone. The Earth turns
+    # 15 degrees of longitude per hour, so local time is about UTC + longitude/15 hours. Real time
+    # zones follow country borders, so this can be an hour or so off, which is fine for daily weather.
+    offset = dt.timedelta(hours=round(place["longitude"] / 15))
+    first_day = start_date or (dt.datetime.now(dt.timezone.utc) + offset).date()
+
+    # Put each time step into the local day it belongs to
+    steps_by_day: dict[dt.date, list[dict[str, Any]]] = {}
+    for i in range(days):
+        steps_by_day[first_day + dt.timedelta(days=i)] = []
+    for step in data["properties"]["timeseries"]:
+        utc_time = dt.datetime.fromisoformat(step["time"].replace("Z", "+00:00"))  # Python 3.10 needs +00:00
+        local_day = (utc_time + offset).date()
+        if local_day in steps_by_day:
+            steps_by_day[local_day].append(step["data"])
+
+    forecast = []
+    for day, steps in steps_by_day.items():
+        if not steps:
+            continue  # no data for this day (MET Norway only reaches about 9 days ahead)
+        temperatures = [step["instant"]["details"]["air_temperature"] for step in steps]
+        # The weather for the period after each step: the next hour if given, else the next 6 hours
+        periods = [step.get("next_1_hours") or step.get("next_6_hours") for step in steps]
+        periods = [p for p in periods if p]
+        codes = [_met_symbol_to_code(p["summary"]["symbol_code"]) for p in periods]
+        codes = [c for c in codes if c is not None]
+        rain_mm = sum(p["details"].get("precipitation_amount", 0) for p in periods)
+        chances = [p["details"]["probability_of_precipitation"] for p in periods
+                   if "probability_of_precipitation" in p["details"]]  # fmt: skip
+        forecast.append(
+            {
+                "date": day.isoformat(),
+                # Higher WMO codes mean worse weather, so the max is the day's worst weather (like Open-Meteo)
+                "condition": WEATHER_CODES[max(codes)] if codes else "Unknown",
+                "temp_min_c": min(temperatures),
+                "temp_max_c": max(temperatures),
+                "rain_chance_percent": max(chances) if chances else None,
+                "rain_mm": round(rain_mm, 1),
+            }
+        )
+
+    if not forecast:
+        raise RuntimeError(
+            "The main weather service (Open-Meteo) is not responding, and the backup (MET Norway) only "
+            "covers about 9 days ahead. Please try again shortly or ask for earlier dates."
+        )
+    result = {
+        "location": place,
+        "timezone": None,  # MET Norway does not say; dates are approximate local dates (see above)
+        "days": forecast,
+        "source": "Weather data by MET Norway (api.met.no, CC BY 4.0)",
+    }
+    if len(forecast) < days:
+        result["note"] = (
+            f"Only {len(forecast)} of the {days} days asked for are available: the main weather service "
+            "is down and the backup only covers about 9 days ahead."
+        )
+    return result
+
+
+def _met_symbol_to_code(symbol: str) -> int | None:
+    """'lightrainshowers_day' -> 80. Returns None for a symbol we do not know."""
+    name = symbol.split("_")[0]  # drop the _day / _night / _polartwilight ending
+    if "thunder" in name:
+        return 95
+    return MET_SYMBOLS.get(name)
 
 
 # ---------------------------------------------------------------------------

@@ -17,7 +17,7 @@ The whole server is one readable file, [server.py](server.py). It can run on you
 
 | Name | Type | What it does | Data source |
 |---|---|---|---|
-| `get_weather` | tool | Daily forecast (conditions, temperature, chance of rain), up to 16 days ahead | Open-Meteo |
+| `get_weather` | tool | Daily forecast (conditions, temperature, chance of rain), up to 16 days ahead | Open-Meteo, with MET Norway as a backup |
 | `search_hotels` | tool | Accommodation around a place, filterable by type and stars, with links to check prices on Google Maps and Booking.com | OpenStreetMap |
 | `find_places` | tool | Sights, temples, restaurants, cafes, markets, malls, parks, bars; best-known first or nearest first | OpenStreetMap |
 | `plan_trip` | prompt | A ready-made request telling Claude which tools to call, in what order, to plan a trip | - |
@@ -29,7 +29,8 @@ Claude --MCP--> server.py
                   1. geocode():  place name -> coordinates
                                  Open-Meteo Geocoding, then Nominatim as a backup
                   2. ask a free API for data around those coordinates
-                                 Open-Meteo (weather) or OpenStreetMap via Overpass (places)
+                                 Open-Meteo (weather, MET Norway as a backup)
+                                 or OpenStreetMap via Overpass (places)
                   3. return a dict that Claude reads and explains to the user
 ```
 
@@ -116,6 +117,7 @@ and point the [MCP Inspector](https://github.com/modelcontextprotocol/inspector)
 - **Check the request before using the network.** Bad dates and out-of-range values fail instantly with a message that says how to fix them.
 - **Two geocoders, because each misses something** (found by testing): Open-Meteo is fast but only knows cities by their English name. Nominatim is the backup: it finds neighbourhoods and landmarks such as Nimmanhaemin or Khao San Road, and names typed in Thai.
 - **Try a second Overpass server** when the first fails or returns an incomplete answer, because the free public servers are often busy.
+- **A backup weather service.** Open-Meteo's free limit is per IP address, so on a shared cloud server it can run out (HTTP 429). The server waits 1.5 seconds and asks once more, then falls back to MET Norway. MET Norway only gives hourly UTC time steps, so the server groups them into days itself, using UTC + longitude/15 hours as a rough local time, and it only reaches about 9 days ahead. If both fail, the error names the problem with each (e.g. `Open-Meteo: HTTP 429; MET Norway: HTTP 503`).
 - **The cloud server keeps no memory between requests** (stateless HTTP), so it can sleep, restart or run as several copies without breaking a conversation.
 
 ## Possible improvements
@@ -135,11 +137,12 @@ pip install pytest
 pytest
 ```
 
-24 tests, no network: a fake replaces `httpx.get`/`httpx.post` and returns canned answers, so tests are fast and put no load on the free services. They cover geocoding (including Thai names and both fallbacks), weather, accommodation filtering and sorting, date and size validation, Overpass failover, and what Claude actually sees through the MCP protocol. GitHub Actions runs lint and tests on Python 3.10 and 3.13 on every push.
+27 tests, no network: a fake replaces `httpx.get`/`httpx.post` and returns canned answers, so tests are fast and put no load on the free services. They cover geocoding (including Thai names and both fallbacks), weather (including the retry and the MET Norway backup), accommodation filtering and sorting, date and size validation, Overpass failover, and what Claude actually sees through the MCP protocol. GitHub Actions runs lint and tests on Python 3.10 and 3.13 on every push.
 
 ## Data sources and licences
 
 - Weather and geocoding: [Open-Meteo](https://open-meteo.com) (CC BY 4.0; the free API is for non-commercial use)
+- Backup weather: [MET Norway](https://api.met.no) (CC BY 4.0; requires a User-Agent that identifies the app)
 - Accommodation and places: © [OpenStreetMap](https://www.openstreetmap.org/copyright) contributors (ODbL), via the [Overpass API](https://wiki.openstreetmap.org/wiki/Overpass_API) and [Nominatim](https://operations.osmfoundation.org/policies/nominatim/)
 - Results carry a `source` field naming where the data came from, as the licences require.
 - This project is not affiliated with Google or Booking.com. The links are ordinary public search pages.

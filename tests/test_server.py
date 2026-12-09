@@ -19,6 +19,7 @@ import server
 GEOCODE = server.GEOCODE_URL
 NOMINATIM = server.NOMINATIM_URL
 FORECAST = server.FORECAST_URL
+MET_NORWAY = server.MET_NORWAY_URL
 OVERPASS_1, OVERPASS_2 = server.OVERPASS_URLS
 
 
@@ -58,6 +59,11 @@ def web(monkeypatch):
     monkeypatch.setattr(httpx, "get", fake.get)
     monkeypatch.setattr(httpx, "post", fake.post)
     return fake
+
+
+@pytest.fixture(autouse=True)
+def no_retry_pause(monkeypatch):
+    monkeypatch.setattr(server, "RETRY_PAUSE_SECONDS", 0)  # retries happen instantly in tests
 
 
 # ---------- sample answers (shortened from real responses) ----------
@@ -170,6 +176,64 @@ def test_weather_too_far_ahead_is_rejected_before_using_the_network(web):
 def test_weather_in_the_past_is_rejected(web):
     with pytest.raises(ValueError, match="in the past"):
         server.get_weather("Chiang Mai", start_date=dt.date.today() - dt.timedelta(days=1))
+
+
+def test_weather_is_asked_again_after_too_many_requests(web):
+    web.on(GEOCODE, {"results": [CHIANG_MAI]})
+    answers = iter([429, forecast_answer(("2026-11-07", 1, 21.9, 28.1, 10, 0.0))])
+    web.on(FORECAST, lambda params: next(answers))
+
+    result = server.get_weather("Chiang Mai", days=1)
+
+    assert result["days"][0]["condition"] == "Mainly clear"
+    assert web.urls().count(FORECAST) == 2
+
+
+def met_step(utc_time, temp, symbol, rain_mm, chance, period="next_1_hours"):
+    """One MET Norway time step (shortened from a real response)."""
+    return {
+        "time": utc_time.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "data": {
+            "instant": {"details": {"air_temperature": temp}},
+            period: {
+                "summary": {"symbol_code": symbol},
+                "details": {"precipitation_amount": rain_mm, "probability_of_precipitation": chance},
+            },
+        },
+    }
+
+
+def test_met_norway_is_the_backup_when_open_meteo_is_down(web):
+    web.on(GEOCODE, {"results": [CHIANG_MAI]})
+    web.on(FORECAST, 503)
+    # Chiang Mai is at longitude 98.98, so local time is taken as UTC+7.
+    # UTC 00:00-12:00 today is 07:00-19:00 local today; UTC 18:00 is 01:00 local tomorrow.
+    today = dt.date.today()
+    utc = dt.datetime(today.year, today.month, today.day, tzinfo=dt.timezone.utc)
+    web.on(MET_NORWAY, {"properties": {"timeseries": [
+        met_step(utc, 22.0, "partlycloudy_day", 0.0, 10),
+        met_step(utc + dt.timedelta(hours=6), 30.5, "rainshowersandthunder_day", 2.2, 80),
+        met_step(utc + dt.timedelta(hours=12), 24.0, "lightrain_night", 1.0, 40, period="next_6_hours"),
+        met_step(utc + dt.timedelta(hours=18), 10.0, "heavysnow_night", 9.0, 100),  # tomorrow: not counted
+    ]}})  # fmt: skip
+
+    result = server.get_weather("Chiang Mai", days=1, start_date=today)
+
+    assert result["days"] == [
+        {"date": today.isoformat(), "condition": "Thunderstorm", "temp_min_c": 22.0, "temp_max_c": 30.5,
+         "rain_chance_percent": 80, "rain_mm": 3.2},
+    ]  # fmt: skip
+    assert "MET Norway" in result["source"]
+    assert web.calls[-1][1] == {"lat": 18.7904, "lon": 98.9847}  # rounded to 4 decimals
+
+
+def test_both_weather_services_down_names_both_problems(web):
+    web.on(GEOCODE, {"results": [CHIANG_MAI]})
+    web.on(FORECAST, 429)
+    web.on(MET_NORWAY, 503)
+
+    with pytest.raises(RuntimeError, match="Open-Meteo: HTTP 429; MET Norway: HTTP 503"):
+        server.get_weather("Chiang Mai", days=1)
 
 
 # ---------- accommodation ----------
